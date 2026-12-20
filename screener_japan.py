@@ -25,6 +25,14 @@ def send_telegram_msg(message: str):
             print(f"[{attempt}/3] 텔레그램 전송 실패: {e}")
             time.sleep(2)
 
+def get_company_name(ticker_symbol: str) -> str:
+    """통과한 종목에 한해 yfinance에서 영문 회사명 조회"""
+    try:
+        info = yf.Ticker(ticker_symbol).info
+        return info.get("shortName") or info.get("longName") or ticker_symbol.replace(".T", "")
+    except Exception:
+        return ticker_symbol.replace(".T", "")
+
 # ==========================================
 # 🚦 1. 닛케이 225 시장 신호등 판정 함수
 # ==========================================
@@ -217,7 +225,8 @@ def main():
 
     if passed_stocks:
         for idx, s in enumerate(passed_stocks[:15], 1):
-            msg += f"{idx}. ⭐ *{s['ticker']}*: `¥{s['price']:,}`\n"
+            name = get_company_name(f"{s['ticker']}.T")
+            msg += f"{idx}. ⭐ *{name} ({s['ticker']})*: `¥{s['price']:,}`\n"
             msg += f"   • 고점 괴리: `{s['drop_pct']}%` (전고점 ¥{s['high_52w']:,})\n"
             msg += f"   • 거래량 수축: `평균의 {s['vol_ratio']}%` 🧊\n"
             msg += f"   • 5일 캔들 응축: `진폭 {s['tight_pct']}%` (일변동: `{s['atr_pct']}%`)\n"
