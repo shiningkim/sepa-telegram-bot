@@ -26,6 +26,18 @@ def send_telegram_msg(message: str):
             time.sleep(2)
 
 # ==========================================
+# 0. 종목 코드로 회사명 조회 (통과 종목 전용)
+# ==========================================
+def get_company_name(ticker_code: str) -> str:
+    try:
+        info = yf.Ticker(f"{ticker_code}.T").info
+        name = info.get("shortName") or info.get("longName") or ticker_code
+        # 텔레그램 Markdown 파싱 오류 방지
+        return name.replace("*", "").replace("_", "").replace("`", "").strip()
+    except Exception:
+        return ticker_code
+
+# ==========================================
 # 1. 닛케이 225 전 종목 풀 (225개)
 # ==========================================
 def get_japan_universe() -> list:
@@ -174,7 +186,8 @@ def main():
 
     if passed:
         for idx, s in enumerate(passed[:15], 1):
-            msg += f"{idx}. ⭐ *{s['ticker']}*: `¥{s['price']:,}`\n"
+            company_name = get_company_name(s['ticker'])
+            msg += f"{idx}. ⭐ *{company_name} ({s['ticker']})*: `¥{s['price']:,}`\n"
             msg += f"   • 베이스 피벗 저항선: `¥{s['pivot']:,}` (괴리율: `{s['gap']}%`)\n"
             msg += f"   • 6개월 박스권 깊이: `{s['base_depth']}%` (바닥 다지기)\n"
             msg += f"   • 거래량 마름(VDU): `평균의 {s['vol_ratio']}%` 🧊\n"
