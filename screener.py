@@ -5,7 +5,7 @@ import pandas as pd
 import yfinance as yf
 from datetime import datetime
 
-BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")  # GitHub Secrets에 등록할 것. 코드에 하드코딩 금지
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 def send_telegram_msg(message: str):
@@ -34,46 +34,57 @@ def send_telegram_msg(message: str):
 # 🚦 1. 윌리엄 오닐 시장 신호등 판정 함수
 # ==========================================
 def analyze_market_traffic_light():
-    """S&P 500 지수를 바탕으로 분산일 및 FTD를 계산하여 신호등 판정"""
+    """SPY(거래량 신뢰도) 기준 분산일·FTD 계산. 표기용 지수 종가는 ^GSPC 사용."""
     try:
-        spy = yf.Ticker("^GSPC")
-        df = spy.history(period="6mo")
-        if len(df) < 50:
+        df = yf.Ticker("SPY").history(period="1y")
+        if len(df) < 60:
             return "🟡 노란불", "지수 데이터 부족", "50%", 0, 0
-            
-        close = df['Close']
-        volume = df['Volume']
+        close, volume = df['Close'], df['Volume']
         current_price = close.iloc[-1]
-        
         sma50 = close.rolling(50).mean().iloc[-1]
-        sma200 = close.rolling(200).mean().iloc[-1]
-        
-        # 최근 25거래일 기준 유효 분산일(Distribution Days) 카운트
-        dist_count = 0
-        recent_25 = df.iloc[-25:]
-        for i in range(1, len(recent_25)):
-            price_change = (recent_25['Close'].iloc[i] - recent_25['Close'].iloc[i-1]) / recent_25['Close'].iloc[i-1]
-            vol_increase = recent_25['Volume'].iloc[i] > recent_25['Volume'].iloc[i-1]
-            
-            # -0.2% 이상 하락 & 거래량 증가 시 분산일
-            if price_change <= -0.002 and vol_increase:
-                dist_count += 1
-                
-        # 신호등 상태 머신 판정
-        if current_price < sma50 or dist_count >= 5:
+        try:
+            index_price = round(float(yf.Ticker("^GSPC").history(period="5d")['Close'].iloc[-1]), 2)
+        except Exception:
+            index_price = round(float(current_price) * 10, 2)
+
+        # 분산일: -0.2% 이상 하락 + 거래량 증가. 25거래일 경과 또는 종가 대비 +5% 회복 시 소멸
+        dist_days = []  # (위치 인덱스, 종가)
+        n = len(df)
+        for i in range(max(1, n - 25), n):
+            chg = close.iloc[i] / close.iloc[i - 1] - 1
+            if chg <= -0.002 and volume.iloc[i] > volume.iloc[i - 1]:
+                dist_days.append((i, close.iloc[i]))
+        dist_days = [(i, c) for i, c in dist_days if current_price < c * 1.05]
+        dist_count = len(dist_days)
+
+        # FTD: 최근 저점 이후 반등 시도 4일차부터, +1.25% 이상 + 거래량 증가
+        ftd = False
+        lookback = df.iloc[-40:]
+        low_pos = int(lookback['Close'].values.argmin())
+        rally_day = len(lookback) - 1 - low_pos
+        if rally_day >= 3:
+            chg = close.iloc[-1] / close.iloc[-2] - 1
+            if chg >= 0.0125 and volume.iloc[-1] > volume.iloc[-2]:
+                ftd = True
+
+        below_50 = current_price < sma50 * 0.99  # 1% 이상 이탈해야 빨간불 (미세 하회 출렁임 방지)
+        if ftd and dist_count < 5:
+            status = "🟢 초록불 (FTD 확인)"
+            cash_guideline = "30% ~ 60% (점진적 노출 확대)"
+            comment = f"팔로스루데이(FTD)가 확인됐습니다. 분산일 {dist_count}개, 주도주 피벗 돌파부터 소액 진입 가능합니다."
+        elif below_50 or dist_count >= 5:
             status = "🔴 빨간불 (Market in Correction)"
             cash_guideline = "80% ~ 100% (매수 금지)"
-            comment = f"지수가 50일선 아래에 위치하거나 분산일({dist_count}개) 과다 누적으로 전면 리스크 관리 국면입니다."
-        elif dist_count >= 3:
+            comment = f"지수가 50일선을 1% 이상 하회했거나 분산일({dist_count}개)이 과다 누적된 리스크 관리 국면입니다."
+        elif dist_count >= 3 or current_price < sma50:
             status = "🟡 노란불 (Uptrend Under Pressure)"
             cash_guideline = "50% ~ 70% (방어적 운용)"
-            comment = f"분산일이 {dist_count}개 누적되어 상승 탄력이 둔화되었습니다. 손절선을 -3%로 단축하십시오."
+            comment = f"분산일 {dist_count}개 누적 또는 50일선 부근 공방 중입니다. 손절선을 -3%로 단축하십시오."
         else:
             status = "🟢 초록불 (Confirmed Uptrend)"
             cash_guideline = "0% ~ 20% (적극 매수 허용)"
             comment = "주요 이평선 위에서 분산일이 통제되고 있어 주도주 피벗 돌파에 적극 진입 가능한 상태입니다."
-            
-        return status, comment, cash_guideline, dist_count, round(current_price, 2)
+        return status, comment, cash_guideline, dist_count, index_price
     except Exception as e:
         print(f"지수 분석 실패: {e}")
         return "⚪ 판정 불가", "네트워크 오류", "50%", 0, 0
@@ -90,7 +101,7 @@ def get_us_tickers() -> list:
             t.strip().replace(".", "-") for t in raw_tickers 
             if t.strip() and not any(c in t for c in ["^", "/", "~", "$", "+"])
         ]
-        return cleaned[:2500]
+        return cleaned  # 알파벳순 앞부분만 자르면 뒤쪽 티커가 통째로 누락됨
     except Exception:
         # 비상용 기본 티커 목록 (URL 연결 장애 시)
         return ["NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "FROG", "AMAL", "TSLA", "VRTX", "MRK"]
@@ -117,21 +128,16 @@ def calculate_rs_score(close_series: pd.Series) -> float:
     except Exception:
         return 0.0
 
-def rank_candidates_by_rs(candidates: list) -> list:
-    """후보군 내 상대 강도를 1~99점 백분위 RS Rating으로 환산하고 내림차순 정렬"""
+def rank_candidates_by_rs(candidates: list, universe_rs: list) -> list:
+    """유동성 필터를 통과한 전체 유니버스 대비 백분위(1~99)로 RS Rating 산출."""
     if not candidates:
         return []
-
+    pool = sorted(universe_rs) if universe_rs else sorted(c.get("rs_raw", 0.0) for c in candidates)
+    import bisect
+    for item in candidates:
+        pct = bisect.bisect_left(pool, item.get("rs_raw", 0.0)) / max(len(pool), 1)
+        item["rs_score"] = max(1, min(99, int(round(pct * 98)) + 1))
     candidates.sort(key=lambda x: x.get("rs_raw", 0.0), reverse=True)
-    total = len(candidates)
-    
-    for idx, item in enumerate(candidates):
-        if total == 1:
-            item["rs_score"] = 99
-        else:
-            # 1위 종목이 99점에 수렴하도록 상대 백분위 부여
-            item["rs_score"] = 99 - int((idx / total) * 98)
-            
     return candidates
 
 # ==========================================
@@ -181,7 +187,7 @@ def check_canslim_fundamentals(ticker: str) -> dict:
                 summary["i_pass"] = True
 
         # 판정: C(분기 실적) 필수 충족 + (A 또는 I 충족 시 CANSLIM 합격)
-        if summary["c_pass"] and (summary["a_pass"] or summary["i_pass"]):
+        if summary["c_pass"] and summary["a_pass"]:  # 기관 지분율은 대부분 통과해 변별력이 없어 참고 정보로만 사용
             summary["is_canslim"] = True
 
     except Exception as e:
@@ -197,6 +203,8 @@ def main():
     
     tickers = get_us_tickers()
     passed_stocks = []
+    universe_rs = []  # RS 백분위 기준 모집단
+    failed_tickers = 0
     
     batch_size = 100
     print(f"시장 신호등: {status} | 종목 스크리닝 시작...")
@@ -223,6 +231,7 @@ def main():
                     dollar_vol = current_price * vol_avg50
                     if current_price < 12.0 or vol_avg50 < 250000 or dollar_vol < 5000000:
                         continue
+                    universe_rs.append(calculate_rs_score(close))
                         
                     # 2. 평소 주가 탄력성 검증 (14일 ATR 비율 >= 2.3% : 둔한 은행/보험주 배제)
                     tr1 = high - low
@@ -244,8 +253,8 @@ def main():
                     sma200 = close.rolling(200).mean().iloc[-1]
                     sma200_20d_ago = close.rolling(200).mean().iloc[-20]
                     
-                    high_52w = close.max()
-                    low_52w = close.min()
+                    high_52w = high.max()
+                    low_52w = low.min()
                     
                     # 4. 미네르비니 추세 템플릿
                     c_trend1 = current_price > sma150 and current_price > sma200
@@ -259,7 +268,9 @@ def main():
                     drop_pct = (current_price - high_52w) / high_52w * 100
                     c_near_high = drop_pct >= -8.0
                     
-                    vol_ratio = (volume.iloc[-1] / vol_avg50) * 100 if vol_avg50 > 0 else 100.0
+                    vol_recent5 = volume.iloc[-5:].mean()
+                    vol_prior50 = volume.iloc[-55:-5].mean()
+                    vol_ratio = (vol_recent5 / vol_prior50) * 100 if vol_prior50 > 0 else 100.0  # 하루짜리 휴장일 착시 방지
                     c_vdu = (15.0 <= vol_ratio <= 55.0)
                     
                     recent_5d_range = ((high.iloc[-5:].max() - low.iloc[-5:].min()) / current_price) * 100
@@ -290,7 +301,8 @@ def main():
     # ==========================================
     # [우선순위 정렬] 오닐 가중 RS 기준으로 종목 정렬 및 1~99 점수 산출
     # ==========================================
-    ranked_stocks = rank_candidates_by_rs(passed_stocks)
+    print(f"유니버스 RS 모집단 {len(universe_rs)}개, 실패 티커 {failed_tickers}개")
+    ranked_stocks = rank_candidates_by_rs(passed_stocks, universe_rs)
     total_count = len(ranked_stocks)
 
     # ==========================================
