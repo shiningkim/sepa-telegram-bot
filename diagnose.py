@@ -143,66 +143,124 @@ def rank_candidates_by_rs(candidates: list, universe_rs: list) -> list:
 # ==========================================
 # 💎 4. CANSLIM 펀더멘털(C, A, I) 정밀 진단
 # ==========================================
+_CIK_MAP = None
+_EDGAR_HEADERS = {"User-Agent": "sepa-telegram-bot research contact@example.com"}
+
+def _edgar_cik(ticker: str):
+    global _CIK_MAP
+    if _CIK_MAP is None:
+        r = requests.get("https://www.sec.gov/files/company_tickers.json",
+                         headers=_EDGAR_HEADERS, timeout=20)
+        r.raise_for_status()
+        _CIK_MAP = {v["ticker"]: v["cik_str"] for v in r.json().values()}
+    return _CIK_MAP.get(ticker.replace("-", ".")) or _CIK_MAP.get(ticker)
+
+def _edgar_series(cik: int, concept: str) -> list:
+    r = requests.get(
+        f"https://data.sec.gov/api/xbrl/companyconcept/CIK{cik:010d}/us-gaap/{concept}.json",
+        headers=_EDGAR_HEADERS, timeout=20)
+    if r.status_code != 200:
+        return []
+    units = r.json().get("units", {})
+    for key in ("USD/shares", "USD"):
+        if key in units:
+            return units[key]
+    return next(iter(units.values()), []) if units else []
+
+def _quarterly_yoy(entries: list):
+    """최근 분기(약 90일 기간, 10-Q/10-K) 값과 전년 동기 값의 성장률. (성장률, 현재값, 전년값)"""
+    from datetime import date
+    quarters = []
+    for e in entries:
+        if e.get("form") not in ("10-Q", "10-K") or "start" not in e:
+            continue
+        days = (date.fromisoformat(e["end"]) - date.fromisoformat(e["start"])).days
+        if 60 <= days <= 120:
+            quarters.append(e)
+    if not quarters:
+        return None
+    quarters.sort(key=lambda e: (e["end"], e["filed"]))
+    cur = quarters[-1]
+    cur_end = date.fromisoformat(cur["end"])
+    prior = [e for e in quarters
+             if 330 <= (cur_end - date.fromisoformat(e["end"])).days <= 400]
+    if not prior:
+        return None
+    prev = prior[-1]
+    if prev["val"] == 0:
+        return None
+    return (cur["val"] - prev["val"]) / abs(prev["val"]), cur["val"], prev["val"]
+
+def _annual_yoy(entries: list):
+    """최근 사업연도(10-K, 약 365일) 값의 전년 대비 성장률."""
+    from datetime import date
+    years = []
+    for e in entries:
+        if e.get("form") != "10-K" or "start" not in e:
+            continue
+        days = (date.fromisoformat(e["end"]) - date.fromisoformat(e["start"])).days
+        if 300 <= days <= 400:
+            years.append(e)
+    if len(years) < 2:
+        return None
+    years.sort(key=lambda e: (e["end"], e["filed"]))
+    cur, prev = years[-1], years[-2]
+    if prev["val"] == 0:
+        return None
+    return (cur["val"] - prev["val"]) / abs(prev["val"])
+
 def check_canslim_fundamentals(ticker: str) -> dict:
     """
-    - C (Current EPS): 최근 분기 EPS 성장률 >= 20%
-    - A (Annual EPS): Forward EPS 성장 잠재력 >= 15%
-    - I (Institutions): 기관 지분율 (참고 정보)
-    yfinance의 info는 Yahoo quoteSummary 엔드포인트를 쓰는데, GitHub Actions 같은
-    데이터센터 IP에서는 429/크럼 오류로 빈 dict가 돌아오는 경우가 잦다.
-    그래서 재시도 + 재무제표 폴백 + 실패 사유 기록을 둔다.
+    SEC EDGAR 공시 데이터로 직접 계산한다.
+    Yahoo info(quoteSummary)는 GitHub Actions IP에서 차단돼 전부 N/A가 되므로 쓰지 않는다.
+    - C: 최근 분기 희석 EPS 전년 동기 성장 >= 20% (적자 기업은 매출 성장으로 대체)
+    - A: 최근 사업연도 EPS 성장 >= 15% (적자 기업은 매출 성장으로 대체)
+    - I: EDGAR에서 제공하지 않아 표시하지 않음
     """
     summary = {
         "ticker": ticker, "is_canslim": False, "c_pass": False, "a_pass": False,
-        "i_pass": False, "eps_growth": "N/A", "inst_ownership": "N/A",
+        "i_pass": False, "eps_growth": "N/A", "inst_ownership": "-",
         "fwd_growth": "N/A", "error": None,
     }
-    t = yf.Ticker(ticker)
-    info = {}
-    last_err = None
-    for attempt in range(3):
-        try:
-            info = t.get_info() or {}
-            if info.get("earningsGrowth") is not None or info.get("heldPercentInstitutions") is not None:
+    try:
+        cik = _edgar_cik(ticker)
+        if not cik:
+            summary["error"] = "EDGAR에서 CIK를 찾지 못함 (외국기업/ADR 가능성)"
+            return summary
+        eps = _edgar_series(cik, "EarningsPerShareDiluted")
+        rev = []
+        for concept in ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues"):
+            rev = _edgar_series(cik, concept)
+            if rev:
                 break
-            last_err = "info 응답에 핵심 필드 없음 (Yahoo 차단/레이트리밋 추정)"
-        except Exception as e:
-            last_err = f"{type(e).__name__}: {e}"
-        time.sleep(2 * (attempt + 1))
 
-    if info:
-        eg = info.get("earningsGrowth")
-        if eg is not None:
-            summary["eps_growth"] = f"{eg * 100:.1f}%"
-            summary["c_pass"] = eg >= 0.20
-        t_eps, f_eps = info.get("trailingEps"), info.get("forwardEps")
-        if t_eps and f_eps and t_eps > 0:
-            growth = (f_eps - t_eps) / t_eps
-            summary["fwd_growth"] = f"{growth * 100:.1f}%"
-            summary["a_pass"] = growth >= 0.15
-        inst = info.get("heldPercentInstitutions")
-        if inst is not None:
-            summary["inst_ownership"] = f"{inst * 100:.1f}%"
-            summary["i_pass"] = inst >= 0.20
+        q = _quarterly_yoy(eps)
+        if q and q[2] > 0:
+            summary["eps_growth"] = f"{q[0] * 100:.1f}%"
+            summary["c_pass"] = q[0] >= 0.20
+        else:
+            qr = _quarterly_yoy(rev)
+            if qr:
+                summary["eps_growth"] = f"매출 {qr[0] * 100:.1f}% (적자라 매출 대체)"
+                summary["c_pass"] = qr[0] >= 0.20
 
-    # 폴백: 분기 손익계산서에서 희석 EPS 전년 동기 비교
-    if summary["eps_growth"] == "N/A":
-        try:
-            q = t.quarterly_income_stmt
-            for row in ("Diluted EPS", "Basic EPS"):
-                if q is not None and row in q.index and q.shape[1] >= 5:
-                    cur, prev = q.loc[row].iloc[0], q.loc[row].iloc[4]
-                    if prev and prev > 0:
-                        g = (cur - prev) / prev
-                        summary["eps_growth"] = f"{g * 100:.1f}% (재무제표)"
-                        summary["c_pass"] = g >= 0.20
-                    break
-        except Exception as e:
-            last_err = last_err or f"재무제표 폴백 실패: {e}"
+        a = _annual_yoy(eps)
+        # 연간 EPS가 적자 구간이면 성장률 해석이 왜곡되므로 매출로 대체
+        annual_eps_vals = [e["val"] for e in eps if e.get("form") == "10-K"]
+        if a is not None and annual_eps_vals and annual_eps_vals[-1] > 0:
+            summary["fwd_growth"] = f"연간EPS {a * 100:.1f}%"
+            summary["a_pass"] = a >= 0.15
+        else:
+            ar = _annual_yoy(rev)
+            if ar is not None:
+                summary["fwd_growth"] = f"연간매출 {ar * 100:.1f}%"
+                summary["a_pass"] = ar >= 0.15
 
-    if summary["eps_growth"] == "N/A" and summary["inst_ownership"] == "N/A":
-        summary["error"] = last_err or "데이터 없음"
-        print(f"[{ticker}] CANSLIM 데이터 조회 실패: {summary['error']}")
+        if summary["eps_growth"] == "N/A" and summary["fwd_growth"] == "N/A":
+            summary["error"] = "EDGAR 재무 데이터 부족"
+    except Exception as e:
+        summary["error"] = f"{type(e).__name__}: {e}"
+        print(f"[{ticker}] CANSLIM EDGAR 조회 실패: {summary['error']}")
 
     summary["is_canslim"] = summary["c_pass"] and summary["a_pass"]
     return summary
@@ -386,18 +444,18 @@ def main():
             msg2 += (
                 f"**{idx}순위. {p['ticker']}** (RS: `{p['rs_score']}` | `${p['price']}`)\n"
                 f"   • 분기 EPS 성장: `{p['eps_growth']}` (기준: +20% 이상)\n"
-                f"   • 포워드 성장 전망: `{p['fwd_growth']}`\n"
+                f"   • 연간 성장: `{p['fwd_growth']}`\n"
                 f"   • 기관 보유 지분율: `{p['inst_ownership']}`\n\n"
             )
 
     data_failed = [f for f in canslim_failed if f.get("error")]
     if data_failed:
-        msg2 += f"🚫 *[데이터 조회 실패 {len(data_failed)}개 — 실적 미달이 아니라 Yahoo 응답 문제]*\n"
+        msg2 += f"🚫 *[데이터 조회 실패 {len(data_failed)}개 — 실적 미달이 아니라 조회 문제]*\n"
         msg2 += f"사유 예시: `{data_failed[0]['error']}`\n\n"
     if canslim_failed:
         msg2 += "⚠️ *[차트만 완성형 (실적 기준 미달 또는 적자/데이터부족)]*\n"
         for f in canslim_failed:
-            msg2 += f"• **{f['ticker']}** (RS `{f['rs_score']}`): 분기EPS `{f['eps_growth']}` / 기관 `{f['inst_ownership']}`\n"
+            msg2 += f"• **{f['ticker']}** (RS `{f['rs_score']}`): 분기 `{f['eps_growth']}` / 연간 `{f['fwd_growth']}`\n"
 
     send_telegram_msg(msg2)
 
