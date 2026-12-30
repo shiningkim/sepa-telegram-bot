@@ -209,6 +209,29 @@ def _annual_yoy(entries: list):
         return None
     return (cur["val"] - prev["val"]) / abs(prev["val"])
 
+
+def _inst_ownership_yahoo(ticker: str):
+    """기관 지분율은 EDGAR에 없어 Yahoo에서 기회적으로 조회한다.
+    GitHub Actions에서 차단되면 None을 반환하고 표시는 '-'로 남는다."""
+    try:
+        t = yf.Ticker(ticker)
+        info = t.get_info() or {}
+        inst = info.get("heldPercentInstitutions")
+        if inst is not None:
+            return float(inst)
+    except Exception:
+        pass
+    try:
+        mh = yf.Ticker(ticker).major_holders
+        if mh is not None and len(mh) > 0:
+            # major_holders: index에 설명, 'Value' 컬럼에 비율이 들어있는 형태
+            for idx in mh.index:
+                if "institution" in str(idx).lower():
+                    return float(mh.loc[idx].iloc[0])
+    except Exception:
+        pass
+    return None
+
 def check_canslim_fundamentals(ticker: str) -> dict:
     """
     SEC EDGAR 공시 데이터로 직접 계산한다.
@@ -261,6 +284,11 @@ def check_canslim_fundamentals(ticker: str) -> dict:
     except Exception as e:
         summary["error"] = f"{type(e).__name__}: {e}"
         print(f"[{ticker}] CANSLIM EDGAR 조회 실패: {summary['error']}")
+
+    inst = _inst_ownership_yahoo(ticker)
+    if inst is not None:
+        summary["inst_ownership"] = f"{inst * 100:.1f}%"
+        summary["i_pass"] = inst >= 0.20
 
     summary["is_canslim"] = summary["c_pass"] and summary["a_pass"]
     return summary
@@ -455,7 +483,7 @@ def main():
     if canslim_failed:
         msg2 += "⚠️ *[차트만 완성형 (실적 기준 미달 또는 적자/데이터부족)]*\n"
         for f in canslim_failed:
-            msg2 += f"• **{f['ticker']}** (RS `{f['rs_score']}`): 분기 `{f['eps_growth']}` / 연간 `{f['fwd_growth']}`\n"
+            msg2 += f"• **{f['ticker']}** (RS `{f['rs_score']}`): 분기 `{f['eps_growth']}` / 연간 `{f['fwd_growth']}` / 기관 `{f['inst_ownership']}`\n"
 
     send_telegram_msg(msg2)
 
